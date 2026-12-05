@@ -25,6 +25,7 @@ my $key = 'gmap_search:q=Perl';
 
 {
     no warnings 'redefine';
+    local *APIProxy::RateLimiter::check = sub { return { allowed => 1 } };
     local *LWP::UserAgent::request = sub {
         BAIL_OUT('Network access is disabled in the cache configuration test');
     };

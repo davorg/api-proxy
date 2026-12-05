@@ -6,6 +6,9 @@ MANIFEST.SKIP
 .dancer
 Makefile.PL
 lib/APIProxy.pm
+lib/APIProxy/Config.pm
+lib/APIProxy/RateLimiter.pm
+lib/APIProxy/CachePolicy.pm
 environments/development.yml
 environments/production.yml
 environments/cloud_run.yml
@@ -20,6 +23,10 @@ t/001_base.t
 t/002_index_route.t
 t/003_gmap_search_route.t
 t/004_cache_configuration.t
+t/005_policy_config.t
+t/006_policy_routes.t
+t/007_redis_limits.t
+t/008_proxy_identity.t
 xt/gmap_search_live.t
 views/layouts/main.tt
 public/javascripts/jquery.js

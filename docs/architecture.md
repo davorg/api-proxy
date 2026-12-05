@@ -1,165 +1,95 @@
 # API proxy architecture
 
-## Application structure
+`APIProxy/bin/app.psgi` loads `APIProxy` and returns the PSGI application.
+Starman hosts it in the Cloud Run container as a non-root user. The release
+workflow builds/deploys only matching version tags; a policy PR does not deploy.
+See [DEPLOY.md](../DEPLOY.md) for the release process.
 
-`APIProxy/bin/app.psgi` adds the application's `lib` directory to `@INC`, loads
-`APIProxy` and returns `APIProxy->to_app`. Plack or Starman hosts that callable;
-there is no database, frontend build or background job system.
+## Components
 
-`APIProxy/lib/APIProxy.pm` contains the application logic. API definitions live
-in `APIProxy/apis.yml` by default; deployments can set `APIPROXY_APIS_FILE` to
-load another YAML file. The checked-in registry exposes `gmap_search` and
-`lastfm`. Callers cannot supply an arbitrary initial upstream URL. The root
-route renders `views/index.tt` inside `views/layouts/main.tt`; static assets
-and error pages live under `public`.
+| Component | Responsibility |
+| --- | --- |
+| `APIProxy/apis.yml` | Schema-2 API definitions and shared policy defaults |
+| `APIProxy::Config` | Strict startup validation, inheritance and request normalisation |
+| `APIProxy` | Routes, CORS, HTTP transport, logging and response pass-through |
+| `APIProxy::RateLimiter` | Atomic shared Redis counters and bounded connection timeouts |
+| `APIProxy::CachePolicy` | Per-API response-cache entry limits and configured TTL |
+| `Dancer2::Plugin::Cache::CHI` | Default private in-process Memory cache |
 
-`app_service` supervises Starman through Daemon::Control. The alternative
-`public/dispatch.cgi` and `public/dispatch.fcgi` entry points load the same PSGI
-application and explicitly select production. They require their own web-server
-integration; they are not involved in the documented Plack/Starman launch path.
+The configuration file can be overridden with `APIPROXY_APIS_FILE`. Its fixed
+upstream URLs and server-side key environment variables remain configuration,
+not caller-supplied values. Parameters are independently UTF-8 percent-encoded
+when constructing upstream URLs. Neither incoming authorization headers nor
+caller API keys are forwarded. See [the policy reference](policies.md) for all
+settings and the schema-1 migration.
 
-For Cloud Run, the Docker image runs Starman directly as a non-root user on the
-injected `PORT`. `environments/cloud_run.yml` selects console logging and
-production error settings. `bin/build_container` publishes to Artifact Registry;
-`bin/deploy_container` deploys by digest with a dedicated runtime service account
-and Secret Manager bindings for configured API keys. GitHub's two deployment
-workflows test pull requests and publish/deploy only from `main`. The domain
-mapping for `proxy.davecross.co.uk` is a one-time setup described in
-[DEPLOY.md](../DEPLOY.md).
-
-## API request flow
+## Request flow
 
 ```mermaid
 flowchart TD
-    A[GET /:api] --> B{Known API name?}
-    B -->|No| N[JSON 404]
-    B -->|Yes| C[Validate and preserve required query parameters]
-    C --> D[Read API key from process environment]
-    D --> E[Look up API name and preserved parameters in CHI]
-    E -->|Hit| F[Log cached request and return cached body]
-    E -->|Miss| G[Build upstream URL with key and parameters]
-    G --> H[LWP GET with timeout and five redirect hops]
-    H --> I{Redirect remains?}
-    I -->|Yes| R[Log redirect limit and return JSON 502]
-    I -->|No| J{Successful upstream status?}
-    J -->|Yes| K[Cache body for 300 seconds]
-    K --> L[Log success, set content type and CORS, return body]
-    J -->|No| M[Log error and return JSON 502 or 504]
+    A[GET /api] --> B{Configured API and permitted Origin?}
+    B -->|No| E[JSON error]
+    B -->|Yes| C[Validate and normalise query / find server key]
+    C --> D[Shared per-client rate limit]
+    D --> F{Worker-local cache hit?}
+    F -->|Yes| G[Apply current caller CORS / return cached response]
+    F -->|No| H[Shared upstream budget by credential variable]
+    H --> I[LWP fetch with timeout and bounded redirects]
+    I --> J{HTTP success and caching enabled?}
+    J -->|Yes| K[Evict oldest entries as needed / cache response]
+    J -->|No| L[Return upstream status, body and headers]
+    K --> L
 ```
 
-This is the implemented flow, including the early cache return and LWP's
-bounded redirect handling. Error branches for missing input/key and thrown
-exceptions are omitted from the diagram for readability.
+Configured throttles return 429 with Retry-After. Limiter failures return 503
+without an upstream call. OPTIONS handles permitted GET preflights without
+upstream/cache access or rate counters. The informational index works without
+API keys or Redis. Unknown routes, invalid query parameters, fixed-value
+conflicts and unknown configuration fields fail explicitly.
 
-## Upstream request construction
+## Responses
 
-The checked-in definitions in `APIProxy/apis.yml` include:
+Fresh and cached responses use the same helper to preserve upstream status,
+body and end-to-end headers. Hop-by-hop headers, including those named by
+Connection, are filtered. Supported content encodings are decoded, removing
+metadata invalidated by decompression; decoding failures retain original bytes
+and encoding headers. Transport exceptions return a generic 502/504 error,
+with the API key redacted from diagnostic logs.
 
-| Field | Value and purpose |
-| --- | --- |
-| `gmap_search.params` | `['q']` |
-| `gmap_search.url` | `https://www.google.com/maps/embed/v1/search?key=KEY_HERE` |
-| `gmap_search.key` | `GOOGLE_MAPS_API_KEY` |
-| `lastfm.params` | `method`, `user`, `period`, `limit`, and `format` |
-| `lastfm.url` | `https://ws.audioscrobbler.com/2.0/?api_key=KEY_HERE` |
-| `lastfm.key` | `LASTFM_API_KEY` |
-| Both APIs | Enable the 300-second cache and use a 30-second timeout |
-| `cache` | `1`, enabling CHI lookups and writes |
-| `timeout` | `30` seconds, passed to LWP::UserAgent |
+The proxy always owns CORS: upstream Access-Control headers are discarded.
+Allowed callers receive the configured origin and Vary metadata even for cache
+hits/errors. Error responses generated by the proxy are JSON and are not cached.
+Upstream HTTP failures are not cached; HTTP-200 API error bodies still follow
+the generic success policy. The HTTP client forwards Referer for existing Maps
+compatibility, but it is not an authentication decision or part of a cache key.
 
-The route rejects missing and whitespace-only required parameters, then preserves
-the submitted value. `URI::Escape` percent-encodes each parameter name and
-value independently as UTF-8 before adding them to the configured upstream URL.
-Reserved characters therefore remain part of their value and cannot inject
-additional query parameters. The string `0` is valid.
+## Cloud Run state
 
-Each cache miss creates a new LWP::UserAgent. It forwards the incoming `Referer`
-if supplied and sets hardcoded browser-like headers, including a Chrome user
-agent and English language preference. Its `Accept-Encoding` header lists only
-the encodings supported by the installed `HTTP::Message` decoders. There is no
-persistent application-level HTTP client. Incoming authorization headers are
-not forwarded by this code.
+Response caches are private to each worker and disappear on restart or
+scale-down. Cache bounds apply per API per worker, not across the service, and
+bound entry count rather than byte size. Correctness does not require a cache
+hit. Duplicate misses in different workers may make duplicate upstream fetches.
 
-LWP follows up to five redirects, including relative `Location` values. If a
-redirect remains after that limit, the route returns a JSON 502 response. The
-timeout applies to individual LWP requests rather than imposing a total deadline
-on route execution.
+Redis holds only rate counters, shared by all workers/instances using the same
+namespace. It does not currently hold response bodies. Redis clients connect
+lazily and reconnect after fork. Configure its network, credentials and optional
+TLS before releasing version 3. The server fails closed for protected requests
+if that backend is missing. Details and rollout checks are in [policies.md](policies.md).
 
-## Cache and responses
+Client identity defaults to the PSGI socket peer, ignoring untrusted forwarded
+headers. A configured trusted hop count enables selection from the right side
+of a verified ingress chain. The global upstream budget applies regardless of
+caller IP. Referer and Origin checks cannot authenticate non-browser clients.
 
-Cache keys are the API name followed by sorted percent-encoded parameter pairs,
-for example `gmap_search:q=Clapham%20Common`. The environment key and incoming
-`Referer` are not part of the key. If upstream output varies with the referrer,
-the current key cannot distinguish those responses. Encoding each value makes
-reserved characters unambiguous and prevents distinct searches from colliding.
+## Logging and operation
 
-Successful decoded bodies and their upstream Content-Type are cached together,
-with a TTL of 300 seconds. Cache hits and fresh responses use the same helper to
-set Content-Type and wildcard CORS. The presence of the cache entry identifies a
-hit, so an empty successful body is cached and returned without another
-upstream request.
+The application logs API name, normalised parameters, request outcome, duration
+and the same client identity used for limiting. Usernames/search terms and IPs
+therefore appear in logs; configure access and retention for the deployment.
+Cloud Run uses console logging with stack traces hidden. Other service entry
+points retain their environment-specific logger settings.
 
-The checked-in YAML configures CHI's Memory driver with `global: 0`. The plugin
-retains this private cache instance across requests within a worker. It requires
-no writable directory or external cache service, and both environments inherit
-the setting. Each Starman worker has its own entries; they are not shared across
-processes or preserved when a worker restarts. A shared production backend can
-be configured through environment YAML if needed; using Memory with `global: 1`
-only shares a datastore between cache instances in the same process.
-
-Fresh success responses use `decoded_content`, retain the upstream Content-Type,
-add wildcard CORS, and otherwise return the route's normal success status.
-Supported content encodings are decoded before the body is cached or returned;
-the corresponding `Content-Encoding` is not forwarded. Textual charsets are
-decoded by `HTTP::Message` before Dancer applies the configured UTF-8 response
-handling. If an upstream response uses an unsupported or malformed encoding,
-the route returns a JSON 502 and does not cache that response. Upstream status
-codes and other metadata are not transparently preserved.
-
-Errors are encoded as JSON by a route-local helper, so successful HTML responses
-are not affected by a global serializer. Unknown APIs return 404, invalid
-parameters return 400, and a missing server API key returns 500. Failed upstream
-HTTP responses and transport exceptions return 502; failures identified as
-timeouts return 504. Error responses use `application/json` and wildcard CORS.
-The exception callbacks save their failure for the outer route to handle, and
-the diagnostic is logged with the configured API key redacted.
-
-## Configuration and logging
-
-`config.yml` selects Template Toolkit with `<% ... %>` delimiters, the main
-layout, UTF-8 handling and `behind_proxy: true`.
-`environments/development.yml` selects console/core
-logging and stack traces. `environments/production.yml` selects warning-level
-file logging, disables stack traces and suppresses server tokens.
-
-`log_request` writes JSON directly with `warn`, independently of Dancer's selected
-logger. It records a Unix timestamp, API name, transformed parameters, outcome,
-duration in seconds and `request->remote_address`. Outcomes include `success`,
-`cached`, `error` and `redirect_error`. Successful fresh responses also write a
-separate Content-Type diagnostic to stderr. Early validation failures are not
-recorded by this helper.
-
-With `app_service`, stderr and stdout go to `PROXY_LOG_DIR/error.log` and
-`PROXY_LOG_DIR/output.log`. Dancer's production file logger is a separate output.
-Search queries and client addresses therefore appear in logs; configure access
-and retention according to the application's deployment needs.
-
-## Extending and operating the application
-
-To add an API, add a YAML mapping with required parameter names, an upstream
-URL containing `KEY_HERE`, an environment-variable name for its key, a cache
-flag and a timeout. The `APIPROXY_APIS_FILE` environment variable selects an
-alternate file. API names become route names, so an entry named `lastfm` is
-available at `/lastfm`. Query parameters are appended whether or not the base
-URL already has a query string.
-
-Add isolated route tests for each new API. Different media types, request
-headers, upstream statuses and URL formats need deliberate handling; the
-current implementation is tailored to one HTML endpoint. If shipping CPAN-style
-source distributions, update `APIProxy/MANIFEST` for added application files.
-
-The application implements no authentication or rate limiting. It uses a
-server-provided key for every uncached request to a known API. Decide who should
-be able to reach the endpoint and enforce the deployment's access policy at
-the application or reverse proxy. Wildcard CORS on a fresh successful response
-is a browser response policy, not an access-control mechanism.
+API keys remain runtime environment values supplied from Secret Manager on
+Cloud Run. Rate-store passwords likewise belong in runtime secrets. The deployment
+script preserves separately configured environment variables but does not create
+Redis or configure its network. No new frontend credentials are introduced.

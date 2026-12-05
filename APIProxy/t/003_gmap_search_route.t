@@ -24,6 +24,7 @@ my @upstream_urls;
 
 {
     no warnings 'redefine';
+    local *APIProxy::RateLimiter::check = sub { return { allowed => 1 } };
     # Guard the transport as well as replacing get: a missed mock must fail
     # locally rather than send a request using a developer's credentials.
     local *LWP::UserAgent::request = sub {
