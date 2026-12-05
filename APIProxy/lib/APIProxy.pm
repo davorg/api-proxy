@@ -9,30 +9,67 @@ use File::Basename qw(dirname);
 use File::Spec;
 use Time::HiRes qw(time);
 use Try::Tiny;
-use YAML ();
+use APIProxy::Config;
+use APIProxy::RateLimiter;
+use APIProxy::CachePolicy;
+use Socket qw(AF_INET AF_INET6 inet_pton);
 
-our $VERSION = '2.0.0';
+our $VERSION = '3.0.0';
 
 # Configuration
-my $CACHE_TTL = 300;  # 5 minutes
-my $REQUEST_TIMEOUT = 30;  # seconds
 my $MAX_REDIRECTS = 5;
 
-# Load API definitions from a configurable file. The checked-in file keeps the
-# current service usable by default, while deployments can provide their own.
+# Load and validate the complete policy before registering any API routes.
 my $api_config_file = $ENV{APIPROXY_APIS_FILE}
   || File::Spec->catfile(dirname(__FILE__), '..', 'apis.yml');
-my $apis = YAML::LoadFile($api_config_file);
-die "API configuration '$api_config_file' must contain a mapping\n"
-  unless ref($apis) eq 'HASH';
-for my $api_name (sort keys %$apis) {
-  my $api = $apis->{$api_name};
-  die "API configuration '$api_config_file': '$api_name' must be a mapping\n"
-    unless ref($api) eq 'HASH';
-  die "API configuration '$api_config_file': '$api_name' needs a URL and key name\n"
-    unless defined $api->{url} && defined $api->{key};
-  die "API configuration '$api_config_file': '$api_name' params must be a list\n"
-    unless ref($api->{params}) eq 'ARRAY';
+my $apis = APIProxy::Config->load_file($api_config_file);
+my $rate_limiter = APIProxy::RateLimiter->new;
+my $trusted_proxy_hops = $ENV{APIPROXY_TRUSTED_PROXY_HOPS} // 0;
+die "APIPROXY_TRUSTED_PROXY_HOPS must be an integer from 0 to 10\n"
+    unless $trusted_proxy_hops =~ /\A\d+\z/ && $trusted_proxy_hops <= 10;
+
+# Use the socket peer by default, regardless of Dancer's behind_proxy setting.
+# Only opt into forwarded addresses after verifying the ingress's hop count.
+sub client_ip {
+    my $peer = request->env->{REMOTE_ADDR} // 'unknown';
+    return $peer unless $trusted_proxy_hops;
+    my @chain = split /\s*,\s*/, request->header('X-Forwarded-For') // '';
+    push @chain, $peer;
+    return $peer if @chain <= $trusted_proxy_hops;
+    my $candidate = $chain[-1 - $trusted_proxy_hops];
+    return $peer unless eval { inet_pton(AF_INET, $candidate) || inet_pton(AF_INET6, $candidate) };
+    return $candidate;
+}
+
+sub check_rate_limit {
+    my ($api_name, $scope, $identity, $policy) = @_;
+    return unless $policy;
+    my $result = eval { $rate_limiter->check($scope, $identity, $policy) };
+    unless ($result) {
+        warn "Rate limit backend unavailable for $api_name\n";
+        return error_response(503, 'Request limiter unavailable; please try again shortly');
+    }
+    unless ($result->{allowed}) {
+        response_header 'Retry-After' => $result->{retry_after};
+        return error_response(429, 'Too many requests; please try again later');
+    }
+    return;
+}
+
+sub apply_cors {
+    my ($api) = @_;
+    my $origins = $api->{cors}{allowed_origins};
+    my $origin = request->header('Origin');
+    response_header 'Access-Control-Expose-Headers' => 'Retry-After';
+    if (grep { $_ eq '*' } @$origins) {
+        response_header 'Access-Control-Allow-Origin' => '*';
+        return 1;
+    }
+    response_header 'Vary' => 'Origin';
+    return 1 unless defined $origin;
+    return 0 unless grep { $_ eq $origin } @$origins;
+    response_header 'Access-Control-Allow-Origin' => $origin;
+    return 1;
 }
 
 # Logging helper
@@ -45,7 +82,7 @@ sub log_request {
     params    => $params,
     status    => $status,
     duration  => $duration,
-    ip        => request->remote_address,
+    ip        => client_ip(),
   };
 
   warn to_json($log_entry) . "\n";
@@ -68,23 +105,26 @@ my $api_route = sub {
   # Start timing the request
   my $start_time = time();
 
-  # Validate required parameters without changing the caller's search terms.
-  my $params = {};
-  for my $param (@{ $api->{params} }) {
-    my $value = query_parameters->get($param);
-    return error_response(400, "Missing '$param' parameter")
-      unless defined $value && $value =~ /\S/;
-    $params->{$param} = $value;
-  }
+  return error_response(403, 'Origin is not allowed') unless apply_cors($api);
+  return error_response(414, 'Query string is too long')
+    if length(request->env->{QUERY_STRING} // '') > 8192;
+  my $input = {};
+  my $query = query_parameters;
+  $input->{$_} = [ $query->get_all($_) ] for $query->keys;
+  my ($params, $validation_error) = APIProxy::Config->validate_params($api, $input);
+  return error_response(400, $validation_error) if $validation_error;
 
   # Check API key
   my $api_key = $ENV{$api->{key}};
   return error_response(500, 'Server API key is not configured') unless $api_key;
 
+  my $limited = check_rate_limit($api_name, 'per_ip', $api_name . ':' . client_ip(), $api->{rate_limits}{per_ip});
+  return $limited if defined $limited;
+
   my $cache_key;
 
   # Check cache if enabled
-  if ($api->{cache}) {
+  if ($api->{cache}{enabled}) {
     $cache_key = join(':', uri_escape_utf8($api_name), map {
       uri_escape_utf8($_) . '=' . uri_escape_utf8($params->{$_})
     } sort keys %$params);
@@ -100,25 +140,29 @@ my $api_route = sub {
     }
   }
 
+  # Cache hits count toward the per-IP limit but not this shared key budget.
+  $limited = check_rate_limit($api_name, 'upstream', $api->{key}, $api->{rate_limits}{upstream});
+  return $limited if defined $limited;
+
   # Construct URL and encode each query component independently so values
   # cannot add parameters and Unicode is sent as UTF-8.
   my $url = $api->{url};
   $url =~ s/KEY_HERE/uri_escape_utf8($api_key)/ge;
   my $uri = URI->new($url);
-  my $query = $uri->query // '';
+  my $upstream_query = $uri->query // '';
   my @query_params = map {
     uri_escape_utf8($_) . '=' . uri_escape_utf8($params->{$_})
   } sort keys %$params;
   if (@query_params) {
-    $query .= '&' if length $query;
-    $query .= join '&', @query_params;
+    $upstream_query .= '&' if length $upstream_query;
+    $upstream_query .= join '&', @query_params;
   }
-  $uri->query($query);
+  $uri->query($upstream_query);
   $url = $uri->as_string;
 
   # Setup UserAgent
   my $ua = LWP::UserAgent->new(
-    timeout => $api->{timeout} || $REQUEST_TIMEOUT,
+    timeout => $api->{timeout},
     max_redirect => $MAX_REDIRECTS,
     agent   => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
   );
@@ -185,12 +229,12 @@ my $api_route = sub {
 
   # Cache complete successful responses. Keep the existing policy of fetching
   # upstream errors again rather than caching a transient failure.
-  if ($api->{cache} && $response->is_success) {
-    cache->set($cache_key, {
+  if ($api->{cache}{enabled} && $response->is_success) {
+    APIProxy::CachePolicy->store(cache(), $api_name, $cache_key, {
       status  => $response->code,
       content => $content,
       headers => $headers,
-    }, $CACHE_TTL);
+    }, $api->{cache});
   }
 
   my $duration = time() - $start_time;
@@ -205,11 +249,28 @@ my $api_route = sub {
 get '/:api'  => $api_route;
 get '/:api/' => $api_route;
 
+my $preflight = sub {
+  my $api = $apis->{route_parameters->get('api')};
+  return error_response(404, 'API not found') unless $api;
+  return error_response(403, 'Origin is not allowed') unless apply_cors($api);
+  return error_response(400, 'Origin is required') unless request->header('Origin');
+  return error_response(405, 'Only GET is allowed')
+    unless (request->header('Access-Control-Request-Method') // '') eq 'GET';
+  my @headers = split /\s*,\s*/, lc(request->header('Access-Control-Request-Headers') // '');
+  return error_response(403, 'Request header is not allowed') if grep { $_ ne 'accept' } @headers;
+  response_header 'Access-Control-Allow-Methods' => 'GET';
+  response_header 'Access-Control-Allow-Headers' => 'Accept';
+  status 204;
+  return '';
+};
+options '/:api' => $preflight;
+options '/:api/' => $preflight;
+
 sub error_response {
   my ($code, $message) = @_;
   status $code;
   content_type 'application/json';
-  response_header 'Access-Control-Allow-Origin' => '*';
+  response_header 'Cache-Control' => 'no-store';
   return to_json({ error => $message });
 }
 
@@ -232,6 +293,7 @@ sub upstream_headers {
   $response->headers->scan(sub {
     my ($name, $value) = @_;
     return if $excluded{lc $name};
+    return if $name =~ /\AAccess-Control-/i;
     push @headers, [ $name, $value ];
   });
 
@@ -245,6 +307,9 @@ sub upstream_response {
   my %seen_headers;
   for my $header (@{ $headers || [] }) {
     my ($name, $value) = @$header;
+    if (lc($name) eq 'vary' && response->header('Vary')) {
+      $value = response->header('Vary') . ', ' . $value;
+    }
     my $normalized_name = lc $name;
     if ($seen_headers{$normalized_name}++) {
       push_response_header $name => $value;
@@ -252,9 +317,6 @@ sub upstream_response {
       response_header $name => $value;
     }
   }
-  response_header 'Access-Control-Allow-Origin' => '*'
-    unless $seen_headers{'access-control-allow-origin'};
-
   return $content;
 }
 

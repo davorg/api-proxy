@@ -1,21 +1,57 @@
-# API names are also the route names. Each key names an environment variable
-# that contains the API secret; keep secret values out of this file.
-gmap_search:
-  params:
-    - q
-  url: https://www.google.com/maps/embed/v1/search?key=KEY_HERE
-  key: GOOGLE_MAPS_API_KEY
-  cache: 1
-  timeout: 30
+# Policy schema version, independent of the application's release version.
+# Secret values belong in environment variables / Secret Manager, never here.
+schema_version: 2
 
-lastfm:
-  params:
-    - method
-    - user
-    - period
-    - limit
-    - format
-  url: https://ws.audioscrobbler.com/2.0/?api_key=KEY_HERE
-  key: LASTFM_API_KEY
-  cache: 1
+defaults:
   timeout: 30
+  reject_unknown_params: true
+  cache:
+    enabled: true
+    ttl_seconds: 300
+    max_entries: 1000
+  # Starting limits, not provider allowances. Redis is required for protected
+  # requests; missing/unavailable Redis fails closed with 503.
+  rate_limits:
+    per_ip:
+      requests: 30
+      window_seconds: 60
+    upstream:
+      requests: 120
+      window_seconds: 60
+
+apis:
+  gmap_search:
+    params:
+      q:
+        type: string
+        required: true
+        max_length: 500
+    url: https://www.google.com/maps/embed/v1/search?key=KEY_HERE
+    key: GOOGLE_MAPS_API_KEY
+    cors:
+      # Retain browser compatibility until existing consumers are inventoried.
+      allowed_origins: ["*"]
+
+  lastfm:
+    url: https://ws.audioscrobbler.com/2.0/?api_key=KEY_HERE
+    key: LASTFM_API_KEY
+    fixed_params:
+      method: user.gettopartists
+      format: json
+    params:
+      user:
+        type: string
+        required: true
+        trim: true
+        max_length: 100
+      period:
+        type: string
+        required: true
+        enum: [7day, 1month, 3month, 6month, 12month, overall]
+      limit:
+        type: integer
+        required: true
+        min: 1
+        max: 1000
+    cors:
+      allowed_origins: [https://davorg.dev]

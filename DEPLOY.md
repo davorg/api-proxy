@@ -1,5 +1,12 @@
 # Deploy api-proxy to Google Cloud Run
 
+**Version 3 preparation:** the checked-in schema-2 policy requires shared Redis
+for rate limits. This workflow does not provision Redis, configure its network,
+or set the new runtime variables. Prepare those separately before releasing;
+otherwise valid API requests return 503 while the index still works. See
+[policy migration and Cloud Run caching](docs/policies.md). Opening a PR does
+not deploy it; release remains explicitly tag-triggered.
+
 The deployment follows [davorg/feeds](https://github.com/davorg/feeds/blob/main/DEPLOY.md):
 two scripts build/push a container and deploy it, while three GitHub Actions
 workflows test routine changes, build tagged releases, and deploy successful
@@ -22,7 +29,7 @@ release images by immutable digest. The target is `https://proxy.davecross.co.uk
 ## Versioning
 
 The application release version is defined once in
-[`APIProxy/lib/APIProxy.pm`](APIProxy/lib/APIProxy.pm), starting at `1.0.0`.
+[`APIProxy/lib/APIProxy.pm`](APIProxy/lib/APIProxy.pm).
 Use stable [Semantic Versioning](https://semver.org/spec/v2.0.0.html): increment
 MAJOR for incompatible API changes, MINOR for compatible features and PATCH for
 compatible fixes. Update `$VERSION` in that file when preparing a release;

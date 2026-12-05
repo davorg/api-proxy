@@ -25,6 +25,22 @@ jobs:
         run: docker build --pull --platform linux/amd64 --tag api-proxy:test .
       - name: Run offline application tests
         run: docker run --rm --entrypoint prove api-proxy:test -IAPIProxy/lib -lr APIProxy/t
+      - name: Verify shared rate limits with Redis
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker network create proxy-policy-test
+          trap 'docker rm --force proxy-policy-redis; docker network rm proxy-policy-test' EXIT
+          docker run --detach --name proxy-policy-redis --network proxy-policy-test redis:7-alpine
+          for _attempt in {1..30}; do
+            if docker exec proxy-policy-redis redis-cli ping | grep --quiet PONG; then
+              break
+            fi
+            sleep 1
+          done
+          docker run --rm --network proxy-policy-test \
+            --env APIPROXY_TEST_REDIS_SERVER=proxy-policy-redis:6379 \
+            --entrypoint prove api-proxy:test -IAPIProxy/lib -v APIProxy/t/007_redis_limits.t
       - name: Smoke test non-root container on a non-default port
         shell: bash
         run: |
